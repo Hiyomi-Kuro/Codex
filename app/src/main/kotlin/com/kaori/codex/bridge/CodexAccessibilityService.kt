@@ -640,57 +640,39 @@ class CodexAccessibilityService : AccessibilityService() {
                     })
             }
         }
-        val accessibilityVerified = accessibilityResult.optBoolean("verified") &&
-            (!stateChangeRequested || accessibilityChanged)
-        if (visualBefore == null && accessibilityVerified) {
-            return accessibilityResult
-        }
-        if (visualBefore == null && accessibilityChanged &&
-            expectedText == null && absentText == null && !stateChangeRequested
-        ) {
+        if (visualBefore == null && expectedText == null && absentText == null && !stateChangeRequested) {
             return accessibilityResult
         }
         val ocrResult = ocr(args)
         if (ocrResult.optBoolean("ok")) {
-            val beforeText = visualBefore?.optString("text") ?: ""
             val afterText = ocrResult.optString("text")
-            val beforeRegions = visualBefore?.optJSONArray("regions")?.toString() ?: ""
-            val afterRegions = ocrResult.optJSONArray("regions")?.toString() ?: ""
-            val visualChanged = visualBefore != null &&
-                (beforeText != afterText || beforeRegions != afterRegions)
-            val expectedFound = expectedText != null &&
-                ocrResult.optBoolean("expectedTextFound")
-            val absentFound = absentText != null &&
-                ocrResult.optBoolean("expectedNotTextFound")
-            val expectationSatisfied = (expectedText == null || expectedFound) &&
-                (absentText == null || !absentFound)
-            val expectedTransition = expectedText != null && expectedFound &&
-                !(visualBefore?.optBoolean("expectedTextFound") ?: false)
-            val absentTransition = absentText != null && !absentFound &&
-                (visualBefore?.optBoolean("expectedNotTextFound") ?: false)
-            val transitionEvidence = visualChanged ||
-                (visualBefore == null && accessibilityChanged) ||
-                expectedTransition || absentTransition
-            val ocrVerified = expectationSatisfied && when {
-                stateChangeRequested -> visualChanged
-                expectedText != null || absentText != null -> transitionEvidence
-                else -> visualChanged
-            }
+            val decision = CodexGestureVerification.evaluate(
+                GestureVerificationEvidence(
+                    beforeText = visualBefore?.optString("text"),
+                    afterText = afterText,
+                    beforeRegions = visualBefore?.optJSONArray("regions")?.toString(),
+                    afterRegions = ocrResult.optJSONArray("regions")?.toString() ?: "",
+                    expectedText = expectedText,
+                    expectedTextFoundBefore = visualBefore?.optBoolean("expectedTextFound"),
+                    expectedTextFoundAfter = expectedText?.let {
+                        ocrResult.optBoolean("expectedTextFound")
+                    },
+                    expectedNotText = absentText,
+                    expectedNotTextFoundBefore = visualBefore?.optBoolean("expectedNotTextFound"),
+                    expectedNotTextFoundAfter = absentText?.let {
+                        ocrResult.optBoolean("expectedNotTextFound")
+                    },
+                    expectedStateChange = stateChangeRequested,
+                    accessibilityChanged = accessibilityChanged,
+                ),
+            )
             return ocrResult
-                .put("verified", ocrVerified)
-                .put("stateChanged", visualChanged)
+                .put("verified", decision.verified)
+                .put("stateChanged", decision.stateChanged)
                 .put("ocrTextBefore", visualBefore?.optString("text") ?: JSONObject.NULL)
                 .put("ocrTextAfter", afterText)
                 .put("evidence", "ocr_text_and_regions")
-                .put("reason", if (ocrVerified) {
-                    "Post-action OCR matches the requested state and differs from the pre-action frame"
-                } else if (!visualChanged && expectedText == null && absentText == null) {
-                    "Post-action OCR is unchanged; gesture dispatch is not visual evidence of a state change"
-                } else if (!expectationSatisfied) {
-                    "Post-action OCR did not satisfy the requested text condition"
-                } else {
-                    "Post-action OCR did not prove a state transition"
-                })
+                .put("reason", decision.reason)
         }
         val visualVerificationFailed = visualBefore != null
         return accessibilityResult

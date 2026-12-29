@@ -67,7 +67,7 @@ object CodexOcr {
         }
         val largest = maxOf(cropped.width, cropped.height)
         if (largest <= requestedMax) {
-            return OcrAnalysisFrame(cropped, sourceRect, 1f)
+            return OcrAnalysisFrame(cropped, sourceRect, 1f, source.width, source.height)
         }
         val scale = requestedMax.toFloat() / largest
         val scaled = Bitmap.createScaledBitmap(
@@ -77,7 +77,7 @@ object CodexOcr {
             true,
         )
         cropped.recycle()
-        return OcrAnalysisFrame(scaled, sourceRect, scale)
+        return OcrAnalysisFrame(scaled, sourceRect, scale, source.width, source.height)
     }
 
     private fun recognizer(language: String?): TextRecognizer {
@@ -200,7 +200,31 @@ object CodexOcr {
                 .put("width", analysis.bitmap.width)
                 .put("height", analysis.bitmap.height)
                 .put("scale", analysis.scale)
-                .put("cropped", true))
+                .put("offset", JSONObject()
+                    .put("x", analysis.sourceRect.left)
+                    .put("y", analysis.sourceRect.top))
+                .put("cropped", analysis.cropped))
+            .put("sourceImage", JSONObject()
+                .put("width", analysis.sourceWidth)
+                .put("height", analysis.sourceHeight))
+            .put("cropRect", JSONObject()
+                .put("left", analysis.sourceRect.left)
+                .put("top", analysis.sourceRect.top)
+                .put("right", analysis.sourceRect.right)
+                .put("bottom", analysis.sourceRect.bottom))
+            .put("analysisSize", JSONObject()
+                .put("width", analysis.bitmap.width)
+                .put("height", analysis.bitmap.height))
+            .put("scale", analysis.scale)
+            .put("offset", JSONObject()
+                .put("x", analysis.sourceRect.left)
+                .put("y", analysis.sourceRect.top))
+            .put("displaySize", JSONObject()
+                .put("width", geometry.width)
+                .put("height", geometry.height))
+            .put("reportedMetrics", JSONObject()
+                .put("width", geometry.reportedWidth)
+                .put("height", geometry.reportedHeight))
             .put("framePersisted", false)
             .put("frameReleased", true)
             .put("visualEvidenceAvailable", true)
@@ -220,7 +244,13 @@ object CodexOcr {
         val bitmap: Bitmap,
         val sourceRect: Rect,
         val scale: Float,
-    )
+        val sourceWidth: Int,
+        val sourceHeight: Int,
+    ) {
+        val cropped: Boolean
+            get() = sourceRect.left != 0 || sourceRect.top != 0 ||
+                sourceRect.right != sourceWidth || sourceRect.bottom != sourceHeight
+    }
 
     private const val DEFAULT_MAX_DIMENSION = 1600
     private const val MIN_MAX_DIMENSION = 320

@@ -60,11 +60,20 @@ internal object CodexScreenCapture {
             hardwareBitmap.recycle()
             result.hardwareBuffer.close()
         }
-        val after = service.displayGeometry()
-        require(before.sameViewport(after)) {
-            "Display changed while capturing the screen frame"
+        try {
+            val after = service.displayGeometry()
+            require(before.sameViewport(after)) {
+                "Display changed while capturing the screen frame"
+            }
+            require(CodexDisplayGeometry.imageMatchesDisplay(bitmap.width, bitmap.height, before)) {
+                "Screen capture dimensions ${bitmap.width}x${bitmap.height} do not match the current " +
+                    "gesture display ${before.width}x${before.height}; coordinate mapping unavailable"
+            }
+            return CapturedScreenFrame(bitmap, before)
+        } catch (exception: Exception) {
+            bitmap.recycle()
+            throw exception
         }
-        return CapturedScreenFrame(bitmap, before)
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())

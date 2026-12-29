@@ -17,6 +17,7 @@ object CodexOcrGeometry {
         require(top < bottom) { "OCR region top must be less than bottom" }
         return NormalizedRegion(left, top, right, bottom)
     }
+
     /** Converts a normalized display region into a non-empty pixel crop. */
     fun pixelRect(region: NormalizedRegion, width: Int, height: Int): Rect {
         require(width > 0 && height > 0) { "Display dimensions must be positive" }
@@ -42,14 +43,15 @@ object CodexOcrGeometry {
     }
 
     /** Converts a pixel bounding box into normalized coordinates clipped to the display. */
-    fun normalizedBounds(bounds: Rect, width: Int, height: Int): JSONObject {
-        require(width > 0 && height > 0) { "Display dimensions must be positive" }
-        return JSONObject()
-            .put("left", (bounds.left.toFloat() / width).coerceIn(0f, 1f))
-            .put("top", (bounds.top.toFloat() / height).coerceIn(0f, 1f))
-            .put("right", (bounds.right.toFloat() / width).coerceIn(0f, 1f))
-            .put("bottom", (bounds.bottom.toFloat() / height).coerceIn(0f, 1f))
-    }
+    fun normalizedBounds(bounds: Rect, width: Int, height: Int): JSONObject =
+        CodexCoordinateMath.normalizedBounds(
+            bounds = bounds.toPixelRect(),
+            sourceRect = PixelRect(0, 0, width, height),
+            scale = 1f,
+            displayWidth = width,
+            displayHeight = height,
+        ).toJson()
+
     /** Maps a box in a cropped and optionally scaled image back to display coordinates. */
     fun normalizedBounds(
         bounds: Rect,
@@ -57,15 +59,22 @@ object CodexOcrGeometry {
         scale: Float,
         width: Int,
         height: Int,
-    ): JSONObject {
-        require(scale.isFinite() && scale > 0f) { "OCR analysis scale must be positive" }
-        require(width > 0 && height > 0) { "Display dimensions must be positive" }
-        return JSONObject()
-            .put("left", ((sourceRect.left + bounds.left / scale) / width).coerceIn(0f, 1f))
-            .put("top", ((sourceRect.top + bounds.top / scale) / height).coerceIn(0f, 1f))
-            .put("right", ((sourceRect.left + bounds.right / scale) / width).coerceIn(0f, 1f))
-            .put("bottom", ((sourceRect.top + bounds.bottom / scale) / height).coerceIn(0f, 1f))
-    }
+    ): JSONObject =
+        CodexCoordinateMath.normalizedBounds(
+            bounds = bounds.toPixelRect(),
+            sourceRect = sourceRect.toPixelRect(),
+            scale = scale,
+            displayWidth = width,
+            displayHeight = height,
+        ).toJson()
+
+    private fun Rect.toPixelRect(): PixelRect = PixelRect(left, top, right, bottom)
+
+    private fun NormalizedBounds.toJson(): JSONObject = JSONObject()
+        .put("left", left)
+        .put("top", top)
+        .put("right", right)
+        .put("bottom", bottom)
 
     private fun normalized(value: String?, name: String, defaultValue: Float): Float {
         val result = if (value == null) {
@@ -88,4 +97,3 @@ data class NormalizedRegion(
     val right: Float,
     val bottom: Float,
 )
-

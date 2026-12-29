@@ -182,11 +182,11 @@ internal object CodexTemplateMatcher {
         )
         val normalizedBounds = CodexOcrGeometry.normalizedBounds(
             bounds,
-            frame.bitmap.width,
-            frame.bitmap.height,
+            frame.geometry.width,
+            frame.geometry.height,
         )
-        val centerX = (best.left + best.width / 2f) / frame.bitmap.width
-        val centerY = (best.top + best.height / 2f) / frame.bitmap.height
+        val centerX = (best.left + best.width / 2f) / frame.geometry.width
+        val centerY = (best.top + best.height / 2f) / frame.geometry.height
         val matched = best.confidence >= threshold
         return JSONObject()
             .put("ok", true)
@@ -205,12 +205,31 @@ internal object CodexTemplateMatcher {
             .put("frameWidth", frame.geometry.width)
             .put("frameHeight", frame.geometry.height)
             .put("frameRotation", frame.geometry.rotation)
+            .put("frameWindowLeft", frame.geometry.windowLeft)
+            .put("frameWindowTop", frame.geometry.windowTop)
+            .put("frameWindowRight", frame.geometry.windowRight)
+            .put("frameWindowBottom", frame.geometry.windowBottom)
             .put("framePackage", frame.geometry.packageName ?: JSONObject.NULL)
+            .put("frame", JSONObject()
+                .put("id", frameId)
+                .put("width", frame.geometry.width)
+                .put("height", frame.geometry.height)
+                .put("rotation", frame.geometry.rotation)
+                .put("coordinateSpace", "display")
+                .put("windowInsets", JSONObject()
+                    .put("left", frame.geometry.windowLeft)
+                    .put("top", frame.geometry.windowTop)
+                    .put("right", frame.geometry.width - frame.geometry.windowRight)
+                    .put("bottom", frame.geometry.height - frame.geometry.windowBottom))
+                .put("package", frame.geometry.packageName ?: JSONObject.NULL))
             .put("templatePath", templatePath ?: JSONObject.NULL)
             .put("templateScale", templateScale)
             .put("framePersisted", false)
             .put("frameReleased", true)
             .put("visualEvidenceAvailable", true)
+            .put("sourceImage", JSONObject()
+                .put("width", frame.bitmap.width)
+                .put("height", frame.bitmap.height))
     }
 
     private fun grayscale(bitmap: Bitmap): ByteArray {

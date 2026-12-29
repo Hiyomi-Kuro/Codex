@@ -186,6 +186,7 @@ class CodexBridgeReceiver : BroadcastReceiver() {
         @Suppress("DEPRECATION")
         val rotation = windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
         val service = accessibility()
+        val geometry = service?.let { runCatching { it.displayGeometry() }.getOrNull() }
         return JSONObject()
             .put("ok", true)
             .put("package", "com.kaori.codex")
@@ -197,6 +198,18 @@ class CodexBridgeReceiver : BroadcastReceiver() {
             .put("width", metrics.widthPixels)
             .put("height", metrics.heightPixels)
             .put("density", metrics.density)
+            .put("gestureWidth", geometry?.width ?: JSONObject.NULL)
+            .put("gestureHeight", geometry?.height ?: JSONObject.NULL)
+            .put("coordinateSpace", "display")
+            .put("windowInsets", geometry?.let {
+                JSONObject()
+                    .put("left", it.windowLeft)
+                    .put("top", it.windowTop)
+                    .put("right", it.width - it.windowRight)
+                    .put("bottom", it.height - it.windowBottom)
+            } ?: JSONObject.NULL)
+            .put("reportedWidth", metrics.widthPixels)
+            .put("reportedHeight", metrics.heightPixels)
             .put("rotation", rotation)
             .put("foregroundPackage", service?.rootInActiveWindow?.packageName?.toString() ?: JSONObject.NULL)
             .put("accessibilityConnected", service != null)
