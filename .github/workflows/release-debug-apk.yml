@@ -1,0 +1,72 @@
+name: Build and release debug APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: debug-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |-
+            platform-tools
+            platforms;android-36
+            build-tools;36.0.0
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk app-debug.apk
+
+      - name: Verify project debug signature
+        shell: bash
+        run: |
+          expected="$(keytool -exportcert -alias androiddebugkey -keystore keystore/debug.keystore -storepass android | sha256sum | awk '{print $1}')"
+          actual="$(apksigner verify --print-certs app-debug.apk | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {gsub(":", "", $2); print tolower($2)}')"
+          test -n "$expected"
+          test -n "$actual"
+          test "$actual" = "$expected"
+          echo "Verified APK certificate SHA-256: $actual"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: debug-${{ github.sha }}
+          name: Codex debug APK (${{ github.sha }})
+          body: Debug APK built from main and signed with this repository's keystore/debug.keystore.
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          files: app-debug.apk
