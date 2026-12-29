@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           expected="$(keytool -exportcert -alias androiddebugkey -keystore keystore/debug.keystore -storepass android | sha256sum | awk '{print $1}')"
-          actual="$(apksigner verify --print-certs app-debug.apk | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {gsub(":", "", $2); print tolower($2)}')"
+          actual="$($ANDROID_HOME/build-tools/36.0.0/apksigner verify --print-certs app-debug.apk | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {gsub(":", "", $2); print tolower($2)}')"
           test -n "$expected"
           test -n "$actual"
           test "$actual" = "$expected"
