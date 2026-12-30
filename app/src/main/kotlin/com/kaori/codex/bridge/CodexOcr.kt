@@ -22,8 +22,6 @@ object CodexOcr {
     /** Performs bounded OCR for a normalized display region. */
     fun read(service: CodexAccessibilityService, args: Map<String, String>): JSONObject {
         var captured: CapturedScreenFrame? = null
-        var analysis: OcrAnalysisFrame? = null
-        var recognizer: TextRecognizer? = null
         return try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 return failure("Screen capture requires Android 11 or newer")
@@ -31,20 +29,38 @@ object CodexOcr {
             val region = CodexOcrGeometry.region(args)
             captured = CodexScreenCapture.capture(service)
             val frameId = CodexFrameRegistry.register(captured.geometry)
-            analysis = prepare(captured.bitmap, region, args)
+            analyze(captured.bitmap, captured.geometry, args, frameId, region)
+        } catch (exception: Exception) {
+            failure(exception.message ?: exception.javaClass.simpleName)
+        } finally {
+            captured?.bitmap?.recycle()
+        }
+    }
+
+    /** Runs OCR against an existing bitmap (for example a frame captured by ui.observe). */
+    fun analyze(
+        bitmap: Bitmap,
+        geometry: DisplayGeometry,
+        args: Map<String, String>,
+        frameId: String,
+        region: NormalizedRegion = CodexOcrGeometry.region(args),
+    ): JSONObject {
+        var analysis: OcrAnalysisFrame? = null
+        var recognizer: TextRecognizer? = null
+        return try {
+            analysis = prepare(bitmap, region, args)
             recognizer = recognizer(args["language"])
             val text = recognize(recognizer, analysis.bitmap)
-            result(text, analysis, region, args, captured.geometry, frameId)
+            result(text, analysis, region, args, geometry, frameId)
         } catch (exception: Exception) {
             failure(exception.message ?: exception.javaClass.simpleName)
         } finally {
             recognizer?.close()
-            analysis?.bitmap?.let { bitmap ->
-                if (bitmap !== captured?.bitmap) {
-                    bitmap.recycle()
+            analysis?.bitmap?.let { frameBitmap ->
+                if (frameBitmap !== bitmap) {
+                    frameBitmap.recycle()
                 }
             }
-            captured?.bitmap?.recycle()
         }
     }
 
@@ -225,6 +241,7 @@ object CodexOcr {
             .put("reportedMetrics", JSONObject()
                 .put("width", geometry.reportedWidth)
                 .put("height", geometry.reportedHeight))
+            .put("cached", false)
             .put("framePersisted", false)
             .put("frameReleased", true)
             .put("visualEvidenceAvailable", true)
@@ -236,6 +253,7 @@ object CodexOcr {
         .put("executed", false)
         .put("verified", false)
         .put("error", message)
+        .put("cached", false)
         .put("framePersisted", false)
         .put("frameReleased", true)
         .put("visualEvidenceAvailable", false)

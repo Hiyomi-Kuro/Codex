@@ -1,0 +1,23 @@
+{
+  "name": "battery-check",
+  "description": "Read-only workflow with safe retry and assertion",
+  "variables": {
+    "minPercent": 20
+  },
+  "steps": [
+    {
+      "id": "battery",
+      "tool": "device.battery",
+      "retries": 2,
+      "retryDelayMs": 100,
+      "save": "battery"
+    },
+    {
+      "assert": {
+        "variable": "battery.percent",
+        "op": "greaterOrEqual",
+        "value": "${minPercent}"
+      }
+    }
+  ]
+}

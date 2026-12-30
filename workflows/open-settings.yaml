@@ -1,0 +1,22 @@
+name: open-settings
+
+variables:
+  target: 蓝牙
+
+steps:
+  - launch:
+      package: com.android.settings
+
+  - wait:
+      text: ${target}
+      timeoutMs: 5000
+
+  - click:
+      text: ${target}
+
+  - assert:
+      exists:
+        text: 设备名称
+
+  - screenshot:
+      name: result

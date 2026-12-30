@@ -2,12 +2,24 @@ package com.kaori.codex.bridge
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.kaori.codex.accessibility.CollectedTree
+import com.kaori.codex.accessibility.UiTreeCollector
+import com.kaori.codex.accessibility.UiTreeOptions
+import com.kaori.codex.event.CodexEventBus
+import com.kaori.codex.protocol.CodexErrorCode
+import com.kaori.codex.protocol.CodexProtocol
+import com.kaori.codex.protocol.CodexToolException
+import com.kaori.codex.ui.CodexSelector
+import com.kaori.codex.ui.UiRefRegistry
+import com.kaori.codex.ui.UiSnapshot
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
@@ -19,21 +31,143 @@ import java.util.concurrent.TimeoutException
 class CodexAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private var lastForegroundPackage: String? = null
+    private val snapshotDerivation = Runnable { deriveNodeEvents() }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         current = this
     }
 
-    override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val type = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window_state_changed"
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> "windows_changed"
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "content_changed"
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> "text_changed"
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> "focus_changed"
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> "scrolled"
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> "clicked"
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> "long_clicked"
+            AccessibilityEvent.TYPE_VIEW_SELECTED -> "selected"
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> "text_selection_changed"
+            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> "notification"
+            else -> "accessibility_${event.eventType}"
+        }
+        val packageName = event.packageName?.toString()
+        val className = event.className?.toString()
+        val text = event.text?.joinToString(" ")?.takeIf { it.isNotBlank() }
+        val description = event.contentDescription?.toString()?.takeIf { it.isNotBlank() }
+        val windowId = event.windowId.takeIf { it >= 0 }
+        CodexEventBus.record(
+            type = type,
+            packageName = packageName,
+            className = className,
+            text = text,
+            description = description,
+            windowId = windowId,
+            eventTime = event.eventTime,
+        )
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            packageName != null && packageName != lastForegroundPackage
+        ) {
+            lastForegroundPackage = packageName
+            CodexEventBus.record(
+                type = "foreground_package_changed",
+                packageName = packageName,
+                className = className,
+                text = text,
+                description = description,
+                windowId = windowId,
+                eventTime = event.eventTime,
+            )
+        }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+        ) {
+            scheduleNodeEventDerivation()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val rotation = runCatching {
+            onMain { CodexDisplayGeometry.read(this).rotation }
+        }.getOrNull()
+        CodexEventBus.record(
+            type = "rotation_changed",
+            details = JSONObject()
+                .put("orientation", newConfig.orientation)
+                .put("rotation", rotation ?: JSONObject.NULL),
+        )
+    }
 
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(snapshotDerivation)
+        UiRefRegistry.clear()
         if (current === this) {
             current = null
         }
         super.onDestroy()
     }
+
+    private fun scheduleNodeEventDerivation() {
+        if (!CodexEventBus.hasSubscribers("node_appeared") &&
+            !CodexEventBus.hasSubscribers("node_disappeared")
+        ) {
+            return
+        }
+        mainHandler.removeCallbacks(snapshotDerivation)
+        mainHandler.postDelayed(snapshotDerivation, 100L)
+    }
+
+    private fun deriveNodeEvents() {
+        try {
+            val tree = onMain {
+                val root = rootInActiveWindow ?: return@onMain null
+                val geometry = CodexDisplayGeometry.read(this)
+                UiTreeCollector.collect(
+                    this,
+                    root,
+                    geometry,
+                    UiTreeOptions(assignRefs = false),
+                )
+            }
+            if (tree != null) {
+                CodexEventBus.publishSnapshot(tree.snapshot)
+            }
+        } catch (_: Exception) {
+            // Event derivation is best-effort diagnostics and must not crash the service.
+        }
+    }
+
+    /** Collects a fresh immutable UI snapshot on the main thread. */
+    internal fun collectTreeOnMain(
+        options: UiTreeOptions = UiTreeOptions(),
+        frameId: String? = null,
+    ): CollectedTree? = onMain {
+        val root = rootInActiveWindow ?: return@onMain null
+        val geometry = CodexDisplayGeometry.read(this)
+        UiTreeCollector.collect(
+            service = this,
+            root = root,
+            geometry = geometry,
+            options = options,
+            frameId = frameId ?: ("frame-" + java.util.UUID.randomUUID().toString().take(8)),
+        )
+    }
+
+    internal fun <AnyT> runOnMainThread(block: () -> AnyT): AnyT = onMain(block)
+
+    internal fun displayGeometryNow(): DisplayGeometry = onMain { CodexDisplayGeometry.read(this) }
+
+    internal fun foregroundErrorFor(args: Map<String, String>): JSONObject? =
+        onMain { foregroundErrorOnMain(args) }
 
     /** Returns visible nodes from the active window and a short state fingerprint. */
     fun dumpUi(): JSONObject = try {
@@ -53,7 +187,7 @@ class CodexAccessibilityService : AccessibilityService() {
                 val root = rootInActiveWindow
                     ?: return@onMain error("No active accessibility window")
                 foregroundErrorOnMain(args)?.let { return@onMain it }
-                val selection = choose(findCandidates(root, args), args)
+                val selection = resolveSelectionOnMain(root, args)
                 if (selection.error != null) {
                     return@onMain selection.error
                 }
@@ -80,9 +214,9 @@ class CodexAccessibilityService : AccessibilityService() {
                 check.error
             } else {
                 val geometry = check.geometry!!
-                val staleError = CodexFrameRegistry.validate(args, geometry)
+                val staleError = CodexFrameRegistry.validate(args, geometry, check.fingerprint, check.windowId)
                 if (staleError != null) {
-                    error(staleError)
+                    error(staleError).put("errorCode", CodexErrorCode.STALE_FRAME.wire)
                 } else {
                     val point = CodexGestureGeometry.point(
                         args["x"],
@@ -113,23 +247,28 @@ class CodexAccessibilityService : AccessibilityService() {
 
     /** Holds a normalized display coordinate through AccessibilityService.dispatchGesture. */
     fun longPress(args: Map<String, String>): JSONObject {
+        val pointResolution = resolveNodePointArgs(args)
+        pointResolution.second?.let { failure ->
+            return failure.put("action", "long_press").put("executed", false).put("verified", false)
+        }
+        val effectiveArgs = pointResolution.first ?: args
         val before = snapshotOrNull()
-        val visualBefore = visualSnapshot(args)
+        val visualBefore = visualSnapshot(effectiveArgs)
         val result = try {
-            val check = onMain { displayCheckOnMain(args) }
+            val check = onMain { displayCheckOnMain(effectiveArgs) }
             if (check.error != null) {
                 check.error
             } else {
                 val geometry = check.geometry!!
-                val staleError = CodexFrameRegistry.validate(args, geometry)
+                val staleError = CodexFrameRegistry.validate(effectiveArgs, geometry, check.fingerprint, check.windowId)
                 if (staleError != null) {
-                    error(staleError)
+                    error(staleError).put("errorCode", CodexErrorCode.STALE_FRAME.wire)
                 } else {
                     val point = CodexGestureGeometry.point(
-                        args["x"],
-                        args["y"],
+                        effectiveArgs["x"],
+                        effectiveArgs["y"],
                         geometry,
-                        args["coordinateSpace"] ?: "display",
+                        effectiveArgs["coordinateSpace"] ?: "display",
                     )
                     val path = Path().apply {
                         moveTo(point.x, point.y)
@@ -149,7 +288,52 @@ class CodexAccessibilityService : AccessibilityService() {
         } catch (exception: Exception) {
             error(exception.message ?: exception.javaClass.simpleName)
         }
-        return finishGestureAction(result, before, args, "long_press", visualBefore)
+        return finishGestureAction(result, before, effectiveArgs, "long_press", visualBefore)
+    }
+
+    private fun resolveNodePointArgs(args: Map<String, String>): Pair<Map<String, String>?, JSONObject?> {
+        val hasRef = !args["ref"].isNullOrBlank()
+        val hasSelector = CodexSelector.hasSelector(args)
+        if (!hasRef && !hasSelector) return Pair(args, null)
+        if (!args["x"].isNullOrBlank() || !args["y"].isNullOrBlank()) {
+            return Pair(
+                null,
+                error("Provide either ref/selector or x/y coordinates, not both")
+                    .put("errorCode", CodexErrorCode.INVALID_ARGUMENT.wire),
+            )
+        }
+        return try {
+            onMain {
+                foregroundErrorOnMain(args)?.let { return@onMain Pair(null, it) }
+                val root = rootInActiveWindow
+                    ?: return@onMain Pair(null, error("No active accessibility window"))
+                val selection = resolveSelectionOnMain(root, args)
+                if (selection.error != null) return@onMain Pair(null, selection.error)
+                val bounds = Rect()
+                selection.node!!.getBoundsInScreen(bounds)
+                if (bounds.isEmpty) {
+                    return@onMain Pair(
+                        null,
+                        error("Selected UI node has empty bounds")
+                            .put("errorCode", CodexErrorCode.NOT_ACTIONABLE.wire),
+                    )
+                }
+                val geometry = CodexDisplayGeometry.read(this)
+                val x = ((bounds.left + bounds.right) / 2f / geometry.width).coerceIn(0f, 1f)
+                val y = ((bounds.top + bounds.bottom) / 2f / geometry.height).coerceIn(0f, 1f)
+                val updated = LinkedHashMap(args)
+                updated["x"] = x.toString()
+                updated["y"] = y.toString()
+                updated["coordinateSpace"] = "display"
+                Pair<Map<String, String>?, JSONObject?>(updated, null)
+            }
+        } catch (exception: Exception) {
+            Pair(
+                null,
+                error(exception.message ?: exception.javaClass.simpleName)
+                    .put("errorCode", CodexErrorCode.INTERNAL_ERROR.wire),
+            )
+        }
     }
     /** Performs two taps in one Accessibility gesture and verifies the resulting state. */
     fun doubleTap(args: Map<String, String>): JSONObject {
@@ -161,9 +345,9 @@ class CodexAccessibilityService : AccessibilityService() {
                 check.error
             } else {
                 val geometry = check.geometry!!
-                val staleError = CodexFrameRegistry.validate(args, geometry)
+                val staleError = CodexFrameRegistry.validate(args, geometry, check.fingerprint, check.windowId)
                 if (staleError != null) {
-                    error(staleError)
+                    error(staleError).put("errorCode", CodexErrorCode.STALE_FRAME.wire)
                 } else {
                     val point = CodexGestureGeometry.point(
                         args["x"],
@@ -223,9 +407,9 @@ class CodexAccessibilityService : AccessibilityService() {
                 check.error
             } else {
                 val geometry = check.geometry!!
-                val staleError = CodexFrameRegistry.validate(args, geometry)
+                val staleError = CodexFrameRegistry.validate(args, geometry, check.fingerprint, check.windowId)
                 if (staleError != null) {
-                    error(staleError)
+                    error(staleError).put("errorCode", CodexErrorCode.STALE_FRAME.wire)
                 } else {
                     val defaultSpace = args["coordinateSpace"] ?: "display"
                     val strokes = mutableListOf<GestureDescription.StrokeDescription>()
@@ -326,7 +510,8 @@ class CodexAccessibilityService : AccessibilityService() {
             onMain {
                 val root = rootInActiveWindow
                     ?: return@onMain error("No active accessibility window")
-                val selection = choose(findCandidates(root, selectorArgs, editableOnly = true), selectorArgs)
+                foregroundErrorOnMain(args)?.let { return@onMain it }
+                val selection = resolveSelectionOnMain(root, selectorArgs, editableOnly = true)
                 if (selection.error != null) {
                     return@onMain selection.error
                 }
@@ -353,8 +538,25 @@ class CodexAccessibilityService : AccessibilityService() {
                 }
                 if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, values)) {
                     return@onMain error("UI node rejected text input")
+                        .put("errorCode", CodexErrorCode.ACCESSIBILITY_ERROR.wire)
+                        .put("executed", false)
                 }
-                JSONObject().put("ok", true).put("action", "input_text")
+                node.refresh()
+                val observed = node.text?.toString()
+                val written = observed == value
+                JSONObject()
+                    .put("ok", true)
+                    .put("action", "input_text")
+                    .put("backend", "accessibility")
+                    .put("executed", true)
+                    .put("written", written)
+                    .put("verified", written)
+                    .put("observedText", observed ?: JSONObject.NULL)
+                    .put("reason", if (written) {
+                        "ACTION_SET_TEXT completed and node text matches the requested value"
+                    } else {
+                        "ACTION_SET_TEXT was dispatched but node text could not be confirmed"
+                    })
             }
         } catch (exception: Exception) {
             error(exception.message ?: exception.javaClass.simpleName)
@@ -374,12 +576,12 @@ class CodexAccessibilityService : AccessibilityService() {
             onMain {
                 val root = rootInActiveWindow
                     ?: return@onMain error("No active accessibility window")
-                val candidates = if (hasSelector(args)) {
-                    findCandidates(root, args)
-                } else {
-                    findCandidates(root, args, scrollableOnly = true)
-                }
-                val selection = choose(candidates, args)
+                foregroundErrorOnMain(args)?.let { return@onMain it }
+                val selection = resolveSelectionOnMain(
+                    root,
+                    args,
+                    scrollableOnly = !hasSelector(args) && args["ref"].isNullOrBlank(),
+                )
                 if (selection.error != null) {
                     return@onMain selection.error
                 }
@@ -443,9 +645,9 @@ class CodexAccessibilityService : AccessibilityService() {
                         check.error
                     } else {
                         val geometry = check.geometry!!
-                        val staleError = CodexFrameRegistry.validate(args, geometry)
+                        val staleError = CodexFrameRegistry.validate(args, geometry, check.fingerprint, check.windowId)
                         if (staleError != null) {
-                            error(staleError)
+                            error(staleError).put("errorCode", CodexErrorCode.STALE_FRAME.wire)
                         } else {
                             val points = gesturePoints(geometry, direction, args)
                             val path = Path().apply {
@@ -466,20 +668,26 @@ class CodexAccessibilityService : AccessibilityService() {
         return finishGestureAction(result, before, args, "swipe", visualBefore)
     }
 
-    /** Waits for a visible UI selector and returns the observed page summary. */
+    /** Waits for a visible UI selector using event notifications with polling fallback. */
     fun waitFor(args: Map<String, String>): JSONObject {
-        if (!hasSelector(args)) {
-            return error("ui.wait requires text, description, resource, or className")
+        if (!CodexSelector.hasSelector(args) && args["ref"].isNullOrBlank()) {
+            return error("ui.wait requires a selector or ref")
+                .put("errorCode", CodexErrorCode.INVALID_ARGUMENT.wire)
         }
-        val timeout = waitMillis(args)
+        val timeout = (args["timeoutMs"]?.toLongOrNull() ?: waitMillis(args))
+            .coerceIn(1L, MAX_WAIT_TIMEOUT_MS)
+        val poll = (args["pollMs"]?.toLongOrNull() ?: WAIT_POLL_MS)
+            .coerceIn(20L, 2000L)
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout)
         var last = JSONObject().put("ok", false).put("error", "UI selector not found")
         while (System.nanoTime() <= deadline) {
+            val sequence = CodexEventBus.currentSequence()
             val result = try {
                 onMain {
+                    foregroundErrorOnMain(args)?.let { return@onMain it }
                     val root = rootInActiveWindow
                         ?: return@onMain error("No active accessibility window")
-                    val selection = choose(findCandidates(root, args), args)
+                    val selection = resolveSelectionOnMain(root, args)
                     if (selection.error == null) {
                         JSONObject()
                             .put("ok", true)
@@ -493,29 +701,65 @@ class CodexAccessibilityService : AccessibilityService() {
             }
             last = result
             if (result.optBoolean("ok")) {
-                return result.put("package", rootPackage()).put("after", dumpUi())
+                val matched = result.optJSONObject("matched")
+                val matchedBounds = matched?.optJSONObject("bounds")
+                val matchedClass = matched?.takeIf { !it.isNull("className") }?.optString("className")
+                val matchedText = matched?.takeIf { !it.isNull("text") }?.optString("text")
+                val tree = runCatching {
+                    collectTreeOnMain(UiTreeOptions(assignRefs = true))
+                }.getOrNull()
+                val snapshot = tree?.snapshot?.let { CodexUiTools.registerSnapshot(it) }
+                val matchedNode = if (snapshot != null && matchedBounds != null) {
+                    snapshot.nodes.firstOrNull { node ->
+                        node.bounds.left == matchedBounds.optInt("left") &&
+                            node.bounds.top == matchedBounds.optInt("top") &&
+                            node.bounds.right == matchedBounds.optInt("right") &&
+                            node.bounds.bottom == matchedBounds.optInt("bottom") &&
+                            (matchedClass == null || node.className == matchedClass) &&
+                            (matchedText == null || node.text == matchedText)
+                    }
+                } else {
+                    null
+                }
+                return result
+                    .put("package", snapshot?.packageName ?: rootPackage())
+                    .put("frameId", snapshot?.frameId ?: JSONObject.NULL)
+                    .put("fingerprint", snapshot?.fingerprint ?: JSONObject.NULL)
+                    .put("ref", matchedNode?.ref ?: JSONObject.NULL)
+                    .put("after", dumpUi())
             }
-            if (result.optString("errorCode") == "ambiguous_selector") {
+            if (result.optString("errorCode") == CodexErrorCode.AMBIGUOUS_SELECTOR.wire) {
                 return result
             }
-            Thread.sleep(WAIT_POLL_MS)
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (remainingMs <= 0L) break
+            CodexEventBus.awaitSequenceAfter(sequence, minOf(poll, remainingMs))
         }
         return last.put("timeoutMs", timeout).put("after", dumpUi())
     }
 
     /** Performs an Android global action and reports the resulting UI state. */
-    fun globalAction(action: Int, name: String): JSONObject {
+    fun globalAction(action: Int, name: String, args: Map<String, String> = emptyMap()): JSONObject {
         val before = snapshotOrNull()
         val result = try {
             if (onMain { performGlobalAction(action) }) {
-                JSONObject().put("ok", true).put("action", name)
+                JSONObject().put("ok", true).put("action", name).put("executed", true)
             } else {
-                error("Global action failed: " + name)
+                error("Global action failed: " + name).put("executed", false)
             }
         } catch (exception: Exception) {
-            error(exception.message ?: exception.javaClass.simpleName)
+            error(exception.message ?: exception.javaClass.simpleName).put("executed", false)
         }
-        return finishAction(result, before, emptyMap())
+        val finished = finishAction(result, before, args)
+        val ok = finished.optBoolean("ok")
+        return finished
+            .put("executed", ok)
+            .put("verified", ok && finished.optBoolean("changed"))
+            .put("reason", if (finished.optBoolean("changed")) {
+                "UI changed after $name"
+            } else {
+                "Global action dispatched; no UI state change observed"
+            })
     }
 
     private fun dumpUiOnMain(): JSONObject {
@@ -727,11 +971,18 @@ class CodexAccessibilityService : AccessibilityService() {
         }
     }
     private fun displayCheckOnMain(args: Map<String, String>): DisplayCheck {
+        val root = rootInActiveWindow
+            ?: return DisplayCheck(null, error("No active accessibility window"))
         val foregroundError = foregroundErrorOnMain(args)
         return if (foregroundError != null) {
             DisplayCheck(null, foregroundError)
         } else {
-            DisplayCheck(CodexDisplayGeometry.read(this), null)
+            DisplayCheck(
+                geometry = CodexDisplayGeometry.read(this),
+                error = null,
+                fingerprint = fingerprintOnMain(root),
+                windowId = root.windowId,
+            )
         }
     }
 
@@ -784,6 +1035,105 @@ class CodexAccessibilityService : AccessibilityService() {
         onMain { rootInActiveWindow?.packageName?.toString() }
     } catch (_: Exception) {
         null
+    }
+
+    internal fun toolError(exception: CodexToolException): JSONObject =
+        CodexProtocol.error(exception.code, exception.message ?: exception.code.wire, exception.details)
+
+    internal fun parseSelectorOrThrow(args: Map<String, String>) = CodexSelector.parse(args)
+
+    private fun resolveSelectionOnMain(
+        root: AccessibilityNodeInfo,
+        args: Map<String, String>,
+        editableOnly: Boolean = false,
+        scrollableOnly: Boolean = false,
+    ): Selection {
+        val geometry = CodexDisplayGeometry.read(this)
+        val tree = UiTreeCollector.collect(
+            service = this,
+            root = root,
+            geometry = geometry,
+            options = UiTreeOptions(assignRefs = true),
+            frameId = "read-" + java.util.UUID.randomUUID().toString().take(8),
+        )
+        val snapshot = tree.snapshot
+        val ref = args["ref"]?.takeIf { it.isNotBlank() }
+        if (ref == null) {
+            args["frameId"]?.takeIf { it.isNotBlank() }?.let { frameId ->
+                UiRefRegistry.validateFrame(frameId, snapshot)?.let { error ->
+                    return Selection(error = toolError(error))
+                }
+            }
+        }
+        if (ref != null) {
+            val resolution = UiRefRegistry.resolve(ref, args["frameId"]?.takeIf { it.isNotBlank() }, snapshot)
+            resolution.error?.let { return Selection(error = toolError(it)) }
+            val node = resolution.node!!
+            val nodeInfo = tree.nodeInfos.getOrNull(node.index)
+                ?: return Selection(error = error("Referenced UI node is unavailable"))
+            if (editableOnly && !node.editable) {
+                return Selection(
+                    error = error("Referenced UI node is not editable")
+                        .put("errorCode", CodexErrorCode.NOT_EDITABLE.wire),
+                )
+            }
+            if (scrollableOnly && !node.scrollable) {
+                return Selection(
+                    error = error("Referenced UI node is not scrollable")
+                        .put("errorCode", CodexErrorCode.NOT_ACTIONABLE.wire),
+                )
+            }
+            return Selection(nodeInfo)
+        }
+        val selector = try {
+            CodexSelector.parse(args)
+        } catch (exception: Exception) {
+            return Selection(
+                error = error(exception.message ?: "Invalid selector")
+                    .put("errorCode", CodexErrorCode.INVALID_ARGUMENT.wire),
+            )
+        }
+        val candidates = snapshot.nodes.filter { node ->
+            if (selector.includeInvisible.not() && !snapshot.isUsable(node)) return@filter false
+            if (editableOnly && !node.editable) return@filter false
+            if (scrollableOnly && !node.scrollable) return@filter false
+            selector.matches(snapshot, node)
+        }
+        if (candidates.isEmpty()) {
+            return Selection(
+                error = error("No visible UI node matched the selector")
+                    .put("errorCode", CodexErrorCode.NOT_FOUND.wire),
+            )
+        }
+        val requestedIndex = selector.candidateIndex ?: args["index"]?.toIntOrNull()
+        if (requestedIndex != null) {
+            val node = candidates.getOrNull(requestedIndex)
+                ?: return Selection(
+                    error = error("Selector index is out of range")
+                        .put("errorCode", CodexErrorCode.INVALID_ARGUMENT.wire),
+                )
+            val nodeInfo = tree.nodeInfos.getOrNull(node.index)
+                ?: return Selection(error = error("Selected UI node is unavailable"))
+            return Selection(nodeInfo)
+        }
+        if (candidates.size > 1) {
+            val summaries = JSONArray()
+            candidates.take(MAX_CANDIDATES).forEachIndexed { index, node ->
+                val info = tree.nodeInfos.getOrNull(node.index)
+                val summary = if (info != null) candidateSummary(info) else JSONObject()
+                summary.put("index", index).put("ref", node.ref ?: JSONObject.NULL)
+                summaries.put(summary)
+            }
+            return Selection(
+                error = error("Selector matched multiple visible UI nodes")
+                    .put("errorCode", CodexErrorCode.AMBIGUOUS_SELECTOR.wire)
+                    .put("candidates", summaries),
+            )
+        }
+        val node = candidates.single()
+        val nodeInfo = tree.nodeInfos.getOrNull(node.index)
+            ?: return Selection(error = error("Selected UI node is unavailable"))
+        return Selection(nodeInfo)
     }
 
     private fun choose(candidates: List<AccessibilityNodeInfo>, args: Map<String, String>): Selection {
@@ -991,21 +1341,13 @@ class CodexAccessibilityService : AccessibilityService() {
     }
 
     private fun fingerprintOnMain(root: AccessibilityNodeInfo): String {
-        val builder = StringBuilder()
-        var count = 0
-        walk(root) { node ->
-            if (isUsable(node)) {
-                count++
-                if (builder.length < MAX_FINGERPRINT_LENGTH) {
-                    builder.append(node.className).append('|')
-                        .append(node.viewIdResourceName).append('|')
-                        .append(node.text?.toString()?.take(MAX_TEXT_LENGTH)).append('|')
-                        .append(node.contentDescription?.toString()?.take(MAX_TEXT_LENGTH)).append('|')
-                }
-            }
-            true
-        }
-        return Integer.toHexString(builder.toString().hashCode()) + ":" + count
+        val geometry = CodexDisplayGeometry.read(this)
+        return UiTreeCollector.collect(
+            service = this,
+            root = root,
+            geometry = geometry,
+            options = UiTreeOptions(assignRefs = false, maxDepth = 32),
+        ).snapshot.fingerprint
     }
 
     private fun isUsable(node: AccessibilityNodeInfo): Boolean {
@@ -1080,6 +1422,8 @@ class CodexAccessibilityService : AccessibilityService() {
     private data class DisplayCheck(
         val geometry: DisplayGeometry?,
         val error: JSONObject?,
+        val fingerprint: String? = null,
+        val windowId: Int? = null,
     )
 
     companion object {
@@ -1092,6 +1436,7 @@ class CodexAccessibilityService : AccessibilityService() {
         private const val MAX_SCROLL_ACTIONS = 4
         private const val DEFAULT_WAIT_MS = 1200L
         private const val MAX_WAIT_MS = 3000L
+        private const val MAX_WAIT_TIMEOUT_MS = 60000L
         private const val WAIT_POLL_MS = 100L
         private const val MAIN_THREAD_TIMEOUT_MS = 2000L
         private const val MIN_GESTURE_DURATION_MS = 80L

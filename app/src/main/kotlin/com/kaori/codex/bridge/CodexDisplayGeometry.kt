@@ -1,5 +1,6 @@
 package com.kaori.codex.bridge
 
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.util.DisplayMetrics
@@ -76,6 +77,35 @@ object CodexDisplayGeometry {
     /** Returns whether a captured Bitmap can be mapped without an unverified rotation transform. */
     fun imageMatchesDisplay(imageWidth: Int, imageHeight: Int, geometry: DisplayGeometry): Boolean =
         CodexCoordinateMath.imageMatchesDisplay(imageWidth, imageHeight, geometry)
+
+    /** Reads current display geometry without an accessibility service (full-screen window bounds). */
+    fun read(context: Context): DisplayGeometry {
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        val display = (context.getSystemService(WindowManager::class.java) as? WindowManager)?.defaultDisplay
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(metrics)
+        @Suppress("DEPRECATION")
+        val rotation = display?.rotation ?: 0
+        val size = currentSize(
+            metrics.widthPixels,
+            metrics.heightPixels,
+            context.resources.configuration.orientation,
+            null,
+        )
+        return DisplayGeometry(
+            width = size.width,
+            height = size.height,
+            rotation = rotation,
+            windowLeft = 0,
+            windowTop = 0,
+            windowRight = size.width,
+            windowBottom = size.height,
+            packageName = null,
+            reportedWidth = metrics.widthPixels,
+            reportedHeight = metrics.heightPixels,
+        )
+    }
 
     /** Reads current rotated display dimensions, insets, and foreground package. */
     fun read(service: CodexAccessibilityService): DisplayGeometry {

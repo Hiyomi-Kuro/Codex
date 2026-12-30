@@ -3,9 +3,9 @@ package com.kaori.codex.bridge
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-/** Keeps OCR frame metadata in memory so stale normalized coordinates can be rejected. */
+/** Keeps OCR/UI frame metadata in memory so stale normalized coordinates can be rejected. */
 object CodexFrameRegistry {
-    /** Registers a frame without retaining any pixels and returns its short-lived opaque ID. */
+    /** Registers an OCR/template frame without retaining any pixels and returns its short-lived opaque ID. */
     fun register(geometry: DisplayGeometry): String {
         cleanup()
         val frameId = UUID.randomUUID().toString()
@@ -13,8 +13,41 @@ object CodexFrameRegistry {
         return frameId
     }
 
+    /** Registers a raw capture frame using a caller-provided ID (geometry validation only). */
+    fun registerWithId(frameId: String, geometry: DisplayGeometry) {
+        cleanup()
+        frames[frameId] = Entry(geometry, System.currentTimeMillis())
+    }
+
+    /** Registers a UI observation frame bound to its accessibility fingerprint and window ID. */
+    fun registerUi(geometry: DisplayGeometry, fingerprint: String, windowId: Int): String {
+        val id = UUID.randomUUID().toString()
+        registerUiWithId(id, geometry, fingerprint, windowId)
+        return id
+    }
+
+    /** Registers a UI frame using a caller-provided frame ID shared with the UI snapshot registry. */
+    fun registerUiWithId(frameId: String, geometry: DisplayGeometry, fingerprint: String, windowId: Int) {
+        cleanup()
+        frames[frameId] = Entry(
+            geometry = geometry,
+            createdAt = System.currentTimeMillis(),
+            fingerprint = fingerprint,
+            windowId = windowId,
+        )
+    }
+
     /** Rejects frame metadata that no longer matches the current display or foreground window. */
-    fun validate(args: Map<String, String>, current: DisplayGeometry): String? {
+    fun validate(args: Map<String, String>, current: DisplayGeometry): String? =
+        validate(args, current, null, null)
+
+    /** Validates frame geometry/package and, for UI frames, the accessibility fingerprint and window ID. */
+    fun validate(
+        args: Map<String, String>,
+        current: DisplayGeometry,
+        currentFingerprint: String?,
+        currentWindowId: Int?,
+    ): String? {
         cleanup()
         val frameId = args["frameId"] ?: args["ocrFrameId"]
         val registered = frameId?.let { frames[it] }
@@ -29,8 +62,35 @@ object CodexFrameRegistry {
         ) {
             return "OCR frame is stale: display rotation, size, window bounds, or foreground package changed"
         }
+        if (registered != null) {
+            if (registered.fingerprint != null &&
+                currentFingerprint != null &&
+                registered.fingerprint != currentFingerprint
+            ) {
+                return "Frame is stale: foreground UI changed since the frame was captured"
+            }
+            if (registered.windowId != null &&
+                currentWindowId != null &&
+                registered.windowId != currentWindowId
+            ) {
+                return "Frame is stale: active accessibility window changed"
+            }
+        }
         return null
     }
+
+    /** Validates a UI frame and returns a structured reason when it is expired or stale. */
+    fun validateStrict(
+        frameId: String,
+        current: DisplayGeometry,
+        currentFingerprint: String?,
+        currentWindowId: Int?,
+    ): String? = validate(
+        mapOf("frameId" to frameId),
+        current,
+        currentFingerprint,
+        currentWindowId,
+    )
 
     private fun metadata(args: Map<String, String>): DisplayGeometry? {
         if (FRAME_KEYS.none(args::containsKey)) {
@@ -78,11 +138,18 @@ object CodexFrameRegistry {
     private fun cleanup() {
         val cutoff = System.currentTimeMillis() - FRAME_TTL_MS
         frames.entries.removeIf { it.value.createdAt < cutoff }
+        if (frames.size > MAX_FRAMES) {
+            frames.entries.sortedBy { it.value.createdAt }
+                .take(frames.size - MAX_FRAMES)
+                .forEach { frames.remove(it.key) }
+        }
     }
 
     private data class Entry(
         val geometry: DisplayGeometry,
         val createdAt: Long,
+        val fingerprint: String? = null,
+        val windowId: Int? = null,
     )
 
     private val frames = ConcurrentHashMap<String, Entry>()
@@ -97,4 +164,5 @@ object CodexFrameRegistry {
         "framePackage",
     )
     private const val FRAME_TTL_MS = 30_000L
+    private const val MAX_FRAMES = 256
 }

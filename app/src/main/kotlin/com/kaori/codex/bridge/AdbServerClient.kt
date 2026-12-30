@@ -99,9 +99,35 @@ object AdbServerClient {
         }
     }
 
-    private fun executeShell(serial: String, command: String): ShellResult {
+    /** Executes a shell command and returns bounded raw output plus exit status. */
+    fun exec(
+        command: String,
+        serial: String? = null,
+        timeoutMs: Int = SHELL_READ_TIMEOUT_MS,
+        maxOutputBytes: Int = MAX_OUTPUT_BYTES,
+    ): AdbExecResult = executeShell(
+        serial?.takeIf { it.isNotBlank() } ?: DEFAULT_SERIAL,
+        command,
+        timeoutMs.coerceIn(500, 60_000),
+        maxOutputBytes.coerceIn(1024, 64 * 1024 * 1024),
+    )
+
+    /** Convenience wrapper returning decoded stdout/stderr/exit status for structured tools. */
+    fun execText(
+        command: String,
+        serial: String? = null,
+        timeoutMs: Int = SHELL_READ_TIMEOUT_MS,
+        maxOutputBytes: Int = MAX_INLINE_OUTPUT_BYTES * 4,
+    ): AdbExecResult = exec(command, serial, timeoutMs, maxOutputBytes)
+
+    private fun executeShell(
+        serial: String,
+        command: String,
+        readTimeoutMs: Int = SHELL_READ_TIMEOUT_MS,
+        maxOutputBytes: Int = MAX_OUTPUT_BYTES,
+    ): AdbExecResult {
         Socket().use { socket ->
-            connect(socket, SHELL_READ_TIMEOUT_MS)
+            connect(socket, readTimeoutMs)
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream())
 
@@ -131,13 +157,13 @@ object AdbServerClient {
                             input,
                             length,
                             stdout,
-                            MAX_OUTPUT_BYTES - stdout.size() - stderr.size(),
+                            maxOutputBytes - stdout.size() - stderr.size(),
                         ) || truncated
                         STDERR_ID -> truncated = readPayload(
                             input,
                             length,
                             stderr,
-                            MAX_OUTPUT_BYTES - stdout.size() - stderr.size(),
+                            maxOutputBytes - stdout.size() - stderr.size(),
                         ) || truncated
                         EXIT_ID -> {
                             val payload = readExactly(input, length)
@@ -150,7 +176,7 @@ object AdbServerClient {
             } catch (_: SocketTimeoutException) {
                 timedOut = true
             }
-            return ShellResult(
+            return AdbExecResult(
                 stdout = stdout.toByteArray(),
                 stderr = stderr.toByteArray(),
                 exitCode = exitCode,
@@ -265,13 +291,16 @@ object AdbServerClient {
     private fun inlineText(bytes: ByteArray): String =
         String(bytes.copyOf(minOf(bytes.size, MAX_INLINE_OUTPUT_BYTES)), StandardCharsets.UTF_8)
 
-    private data class ShellResult(
+    data class AdbExecResult(
         val stdout: ByteArray,
         val stderr: ByteArray,
         val exitCode: Int?,
         val timedOut: Boolean,
         val truncated: Boolean,
-    )
+    ) {
+        val outputText: String
+            get() = String(stdout + stderr, StandardCharsets.UTF_8)
+    }
 
     private const val SERVER_HOST = "127.0.0.1"
     private const val SERVER_PORT = 5037

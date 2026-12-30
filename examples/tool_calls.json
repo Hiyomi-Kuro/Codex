@@ -1,0 +1,32 @@
+[
+  {
+    "requestId": "example-observe",
+    "op": "tool",
+    "tool": "ui.observe",
+    "args": {
+      "accessibility": "true",
+      "screenshot": "true",
+      "annotations": "true",
+      "ocr": "auto",
+      "compact": "true",
+      "limit": "80"
+    }
+  },
+  {
+    "requestId": "example-find",
+    "op": "tool",
+    "tool": "ui.find_all",
+    "args": {
+      "selector": "//Button",
+      "limit": "20"
+    }
+  },
+  {
+    "requestId": "example-batch",
+    "op": "tool",
+    "tool": "tools.batch",
+    "args": {
+      "calls": "[{\"tool\":\"ui.exists\",\"args\":{\"text\":\"Wi-Fi\"}},{\"tool\":\"device.battery\",\"args\":{}}]"
+    }
+  }
+]

@@ -1,0 +1,23 @@
+name: scroll-settings-and-capture
+
+steps:
+  - launch:
+      package: com.android.settings
+  - wait_package:
+      package: com.android.settings
+      timeoutMs: 8000
+  - repeat:
+      count: 3
+      steps:
+        - swipe:
+            direction: up
+            durationMs: 350
+        - wait_stable:
+            stableMs: 300
+            timeoutMs: 3000
+  - screenshot:
+      name: final
+  - observe:
+      accessibility: true
+      compact: true
+      limit: 60
